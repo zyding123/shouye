@@ -187,6 +187,10 @@ sudo pmset -a disablesleep 0   # 恢复
    的绝对路径，并用 `MacOSX.sdk` 这个通用符号链接指向当前 SDK。
    （如果本机 Xcode 许可未接受，`/usr/bin/swiftc` 会拒绝工作，但 CLT 那份可以。）
 
+7. **不使用 `NSStatusItem.button.toolTip`**：macOS 27.2 起有系统 bug —— 菜单栏 tooltip 窗口会卡在屏幕上，
+   且每次重设 `toolTip` 会把它拖到鼠标当前位置（Apple 开发者论坛 856187）。
+   本程序的状态由标题文字「守夜 / 休眠」和菜单里的状态行表达，因此直接不用 tooltip 来规避。
+
 ### 诊断命令
 
 ```bash

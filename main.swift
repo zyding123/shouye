@@ -542,7 +542,9 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         if let b = statusItem.button {
             b.image = makeStatusImage(on: isOn)
             b.title = isOn ? " 守夜" : " 休眠"
-            b.toolTip = isOn ? "合盖不休眠：已开启" : "已恢复系统默认：合盖会休眠"
+            // 不设置 b.toolTip：macOS 27.2 起存在系统 bug —— 菜单栏 tooltip 窗口会卡在屏幕上，
+            // 且每次重新设置 toolTip 会把这个卡住的窗口拖到鼠标当前位置（Apple 开发者论坛 856187）。
+            // 状态已由标题文字「守夜 / 休眠」和菜单里的状态行表达，不依赖 tooltip。
         }
 
         if isOn {
@@ -588,7 +590,6 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         if let error = statusError {
             statusLine.title = "状态：\(error)"
             statusItem.button?.title = " 待处理"
-            statusItem.button?.toolTip = error
         }
         if recoveryPending || desiredOn { toggleItem.title = "暂停 / 重试恢复合盖休眠" }
     }
