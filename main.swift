@@ -303,6 +303,176 @@ func restoreSleepOnce(expectedOwner: String? = nil) -> Bool {
     }
 }
 
+// MARK: - 检查更新（GitHub Releases）
+
+let kUpdateRepo = "zyding123/shouye"
+let kUpdateAPI = "https://api.github.com/repos/\(kUpdateRepo)/releases/latest"
+let kUpdateAtom = "https://github.com/\(kUpdateRepo)/releases.atom"
+let kUpdatePage = "https://github.com/\(kUpdateRepo)/releases/latest"
+let kPrefUpdateLastCheck = "updateLastCheck"
+let kPrefUpdateSkipped = "updateSkippedVersion"
+
+func appVersion() -> String {
+    return Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+}
+
+/// 按点分段做数值比较（1.10.0 > 1.9.9），返回 a 是否比 b 新。
+func isVersion(_ a: String, newerThan b: String) -> Bool {
+    let x = a.split(separator: ".").map { Int($0) ?? 0 }
+    let y = b.split(separator: ".").map { Int($0) ?? 0 }
+    for i in 0..<max(x.count, y.count) {
+        let l = i < x.count ? x[i] : 0
+        let r = i < y.count ? y[i] : 0
+        if l != r { return l > r }
+    }
+    return false
+}
+
+struct UpdateInfo {
+    let version: String
+    let pageURL: URL
+    let zipURL: URL?
+    let checksumsURL: URL?
+}
+
+func updateAssetURL(_ version: String, _ fileName: String) -> URL? {
+    return URL(string: "https://github.com/\(kUpdateRepo)/releases/download/v\(version)/\(fileName)")
+}
+
+/// 解析 GitHub Releases API 的 /releases/latest 响应（只取 tag、页面地址与两个附件）。
+func parseLatestRelease(_ data: Data) -> UpdateInfo? {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let tag = obj["tag_name"] as? String else { return nil }
+    let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    guard !version.isEmpty else { return nil }
+    guard let pageURL = (obj["html_url"] as? String).flatMap({ URL(string: $0) })
+            ?? URL(string: "https://github.com/\(kUpdateRepo)/releases/tag/v\(version)") else { return nil }
+    var zip: URL? = nil
+    var sums: URL? = nil
+    if let assets = obj["assets"] as? [[String: Any]] {
+        for a in assets {
+            guard let name = a["name"] as? String,
+                  let url = (a["browser_download_url"] as? String).flatMap({ URL(string: $0) }) else { continue }
+            if name.hasSuffix(".zip") && name.contains("macOS") { zip = url }
+            if name == "SHA256SUMS.txt" { sums = url }
+        }
+    }
+    return UpdateInfo(version: version, pageURL: pageURL, zipURL: zip, checksumsURL: sums)
+}
+
+/// 回退：解析 releases.atom，取第一条 entry 的 releases/tag/<tag>。
+func parseAtomLatestVersion(_ data: Data) -> String? {
+    guard let s = String(data: data, encoding: .utf8),
+          let start = s.range(of: "<entry>") else { return nil }
+    let rest = s[start.upperBound...]
+    guard let r = rest.range(of: #"releases/tag/([^"]+)"#, options: .regularExpression) else { return nil }
+    let tag = String(rest[r]).replacingOccurrences(of: "releases/tag/", with: "")
+    return tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+}
+
+/// 从 SHA256SUMS.txt 里找指定文件名的哈希（小写十六进制）。
+func parseSHA256Sums(_ text: String, file: String) -> String? {
+    for line in text.split(whereSeparator: \.isNewline) {
+        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard parts.count >= 2 else { continue }
+        let name = parts.last!.trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+        if name == file { return parts[0].lowercased() }
+    }
+    return nil
+}
+
+func makeUpdateSession() -> URLSession {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 10
+    cfg.timeoutIntervalForResource = 180
+    cfg.httpAdditionalHeaders = ["User-Agent": "Shouye/\(appVersion())"]
+    return URLSession(configuration: cfg)
+}
+
+/// 查询最新版本：先走 GitHub API；失败或被限流时回退 Atom feed。
+func fetchLatestUpdate(_ session: URLSession, completion: @escaping (UpdateInfo?) -> Void) {
+    func atomFallback() {
+        guard let atomURL = URL(string: kUpdateAtom) else { completion(nil); return }
+        session.dataTask(with: atomURL) { d, _, _ in
+            guard let d = d, let v = parseAtomLatestVersion(d) else { completion(nil); return }
+            let page = URL(string: "https://github.com/\(kUpdateRepo)/releases/tag/v\(v)") ?? URL(string: kUpdatePage)!
+            completion(UpdateInfo(version: v, pageURL: page,
+                                  zipURL: updateAssetURL(v, "Shouye-\(v)-macOS-universal.zip"),
+                                  checksumsURL: updateAssetURL(v, "SHA256SUMS.txt")))
+        }.resume()
+    }
+    guard let api = URL(string: kUpdateAPI) else { completion(nil); return }
+    var req = URLRequest(url: api)
+    req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    session.dataTask(with: req) { data, _, _ in
+        if let d = data, let info = parseLatestRelease(d) { completion(info) } else { atomFallback() }
+    }.resume()
+}
+
+func makeUpdateApplyScript(pid: Int32, appPath: String, newAppPath: String) -> String {
+    return """
+i=0
+while kill -0 \(pid) 2>/dev/null; do
+  i=$((i+1)); [ "$i" -gt 200 ] && exit 2
+  sleep 0.1
+done
+rm -rf \(shellQuote(appPath)).old 2>/dev/null
+mv \(shellQuote(appPath)) \(shellQuote(appPath)).old || exit 3
+if cp -R \(shellQuote(newAppPath)) \(shellQuote(appPath)); then
+  rm -rf \(shellQuote(appPath)).old
+  open \(shellQuote(appPath))
+else
+  rm -rf \(shellQuote(appPath))
+  mv \(shellQuote(appPath)).old \(shellQuote(appPath))
+  exit 4
+fi
+"""
+}
+
+/// 校验下载的更新包并解压：SHA256 对照 → ditto 解压 → 核对 App 版本与包标识。
+/// 成功返回新 App 的 URL，失败返回错误文案。
+func verifyAndExtractUpdate(_ info: UpdateInfo, zip: URL, work: URL) -> (app: URL?, error: String?) {
+    // 1. 校验 SHA256（能从 release 取到 SHA256SUMS.txt 时才校验）
+    if let sumsURL = info.checksumsURL {
+        let session = makeUpdateSession()
+        var sumsText: String?
+        let sem = DispatchSemaphore(value: 0)
+        session.dataTask(with: sumsURL) { d, _, _ in
+            if let d = d { sumsText = String(data: d, encoding: .utf8) }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 15)
+        if let text = sumsText, let expected = parseSHA256Sums(text, file: zip.lastPathComponent) {
+            let (code, out) = runTask("/usr/bin/shasum", ["-a", "256", zip.path], timeout: 30)
+            let actual = out.split(whereSeparator: \.isWhitespace).first.map { String($0).lowercased() } ?? ""
+            if code != 0 || actual != expected {
+                return (nil, "下载的更新包与 SHA256SUMS.txt 不一致，已放弃安装。")
+            }
+            logEvent("更新包 SHA256 校验通过")
+        } else {
+            logEvent("未能在 SHA256SUMS.txt 中核对 \(zip.lastPathComponent)，跳过校验")
+        }
+    }
+    // 2. 解压
+    let extract = work.appendingPathComponent("extract")
+    do { try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true) } catch {
+        return (nil, "无法创建解压目录：\(error.localizedDescription)")
+    }
+    let (uCode, uOut) = runTask("/usr/bin/ditto", ["-x", "-k", zip.path, extract.path], timeout: 120)
+    guard uCode == 0 else { return (nil, "解压更新包失败：\(shellLine(uOut))") }
+    guard let appName = (try? FileManager.default.contentsOfDirectory(atPath: extract.path))?.first(where: { $0.hasSuffix(".app") }) else {
+        return (nil, "更新包里没有找到 App。")
+    }
+    let newApp = extract.appendingPathComponent(appName)
+    guard let plist = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist")),
+          let newVersion = plist["CFBundleShortVersionString"] as? String,
+          newVersion == info.version,
+          (plist["CFBundleIdentifier"] as? String) == "com.aries.lidguard" else {
+        return (nil, "更新包里的 App 版本或标识与预期不符，已放弃。")
+    }
+    return (newApp, nil)
+}
+
 // MARK: - 主控制器
 
 final class LidGuard: NSObject, NSApplicationDelegate {
@@ -319,6 +489,7 @@ final class LidGuard: NSObject, NSApplicationDelegate {
     var offDelayItem: NSMenuItem!
     var externalDisplayItem: NSMenuItem!
     var fixAuthItem: NSMenuItem!
+    var updateItem: NSMenuItem!
 
     var isOn = false            // 最近一次回读确认的实际状态
     var desiredOn = false      // 用户当前意图，与实际状态分开
@@ -338,6 +509,12 @@ final class LidGuard: NSObject, NSApplicationDelegate {
     var pendingDisplayOff: Timer?
     var healthTimer: Timer?
 
+    // 检查更新
+    var checkingUpdate = false
+    var pendingUpdate: UpdateInfo?
+    var updateSession: URLSession?
+    var updateDownload: URLSessionDownloadTask?
+
     // ---------- 生命周期 ----------
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -345,7 +522,7 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         buildMenu()
         refreshAuthorized()
         syncStateFromSystem()
-        logEvent("—— 启动，授权=\(authorized)，SleepDisabled=\(currentSleepDisabled().map(String.init) ?? "?")")
+        logEvent("—— 启动 v\(appVersion())，授权=\(authorized)，SleepDisabled=\(currentSleepDisabled().map(String.init) ?? "?")")
         startBatteryTimer()
         startLidTimer()
         startHealthTimer()
@@ -376,6 +553,11 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         if isOn && !desiredOn { _ = disableMode(reason: "未建立恢复保护") }
         checkBattery()
         refreshUI()
+
+        // 启动 10 秒后检查一次更新（每天最多一次；菜单里的「检查更新…」可随时手动查）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            self?.autoCheckForUpdate()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -512,6 +694,10 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         let logItem = NSMenuItem(title: "查看运行记录…", action: #selector(onShowLog), keyEquivalent: "")
         logItem.target = self
         menu.addItem(logItem)
+
+        updateItem = NSMenuItem(title: "检查更新…", action: #selector(onCheckUpdate), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1145,6 +1331,165 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         _ = runTask("/usr/bin/open", ["-t", kEventLog])
     }
 
+    // MARK: - 检查更新与自动安装
+
+    @objc func onCheckUpdate() {
+        guard !checkingUpdate else { return }
+        logEvent("手动检查更新")
+        checkForUpdate(manual: true)
+    }
+
+    /// 启动 10 秒后调用；一天最多自动查一次。
+    func autoCheckForUpdate() {
+        let last = defaults.double(forKey: kPrefUpdateLastCheck)
+        let now = Date().timeIntervalSince1970
+        if last > 0, now - last < 24 * 3600 { return }
+        checkForUpdate(manual: false)
+    }
+
+    func checkForUpdate(manual: Bool) {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        defaults.set(Date().timeIntervalSince1970, forKey: kPrefUpdateLastCheck)
+        updateItem.title = "正在检查更新…"
+        updateSession?.invalidateAndCancel()
+        let session = makeUpdateSession()
+        updateSession = session
+        fetchLatestUpdate(session) { [weak self] info in
+            DispatchQueue.main.async { self?.didCheckUpdate(info, manual: manual) }
+        }
+    }
+
+    func didCheckUpdate(_ info: UpdateInfo?, manual: Bool) {
+        checkingUpdate = false
+        guard let info = info else {
+            if pendingUpdate == nil { updateItem.title = "检查更新…" }
+            if manual { alert("检查更新失败", "无法从 GitHub 获取版本信息，请检查网络后重试。") }
+            return
+        }
+        if isVersion(info.version, newerThan: appVersion()) {
+            pendingUpdate = info
+            updateItem.title = "有新版本 \(info.version) 可下载…"
+            logEvent("发现新版本 \(info.version)（当前 \(appVersion())）")
+            let skipped = defaults.string(forKey: kPrefUpdateSkipped)
+            if manual || skipped != info.version { promptUpdate(info) }
+        } else {
+            pendingUpdate = nil
+            updateItem.title = "检查更新…"
+            if manual { alert("已是最新版本", "当前版本 \(appVersion()) 已是最新。") }
+        }
+    }
+
+    func promptUpdate(_ info: UpdateInfo) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "发现新版本 \(info.version)"
+        a.informativeText = "当前版本 \(appVersion())。\n下载与安装都在应用内完成，装好后会自动重启守夜。"
+        a.addButton(withTitle: "下载并安装")
+        a.addButton(withTitle: "稍后")
+        a.addButton(withTitle: "跳过此版本")
+        a.addButton(withTitle: "查看发布说明")
+        let response = a.runModal()
+        if response == .alertFirstButtonReturn {
+            startUpdateDownload(info)
+        } else if response == .alertThirdButtonReturn {
+            defaults.set(info.version, forKey: kPrefUpdateSkipped)
+            logEvent("已跳过版本 \(info.version)")
+        } else if response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3 {
+            NSWorkspace.shared.open(info.pageURL)
+        }
+    }
+
+    func startUpdateDownload(_ info: UpdateInfo) {
+        guard let zipURL = info.zipURL else {
+            logEvent("该版本没有 zip 附件，改为打开 Release 页面")
+            NSWorkspace.shared.open(info.pageURL)
+            return
+        }
+        guard updateDownload == nil else { return }
+        updateItem.isEnabled = false
+        updateItem.title = "正在下载更新 \(info.version)…"
+        logEvent("开始下载更新 \(info.version)")
+        updateSession?.invalidateAndCancel()
+        let session = makeUpdateSession()
+        updateSession = session
+        updateDownload = session.downloadTask(with: zipURL) { [weak self] tmp, _, err in
+            // 临时文件在回调返回后会被系统删除，必须在这里同步搬走再切主线程
+            var saved: URL?
+            if let tmp = tmp {
+                let fm = FileManager.default
+                let dir = fm.temporaryDirectory.appendingPathComponent("shouye-update-\(info.version)")
+                try? fm.removeItem(at: dir)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent(zipURL.lastPathComponent)
+                if (try? fm.moveItem(at: tmp, to: dest)) != nil { saved = dest }
+            }
+            DispatchQueue.main.async { self?.didDownloadUpdate(info, zipURL: zipURL, temp: saved, error: err) }
+        }
+        updateDownload?.resume()
+    }
+
+    func didDownloadUpdate(_ info: UpdateInfo, zipURL: URL, temp: URL?, error: Error?) {
+        updateDownload = nil
+        updateItem.isEnabled = true
+        guard let temp = temp else {
+            logEvent("更新下载失败：\(error?.localizedDescription ?? "未知错误")")
+            updateItem.title = "检查更新…"
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "更新下载失败"
+            a.informativeText = error?.localizedDescription ?? "请检查网络后重试。"
+            a.addButton(withTitle: "好")
+            a.addButton(withTitle: "打开下载页面")
+            if a.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(info.pageURL) }
+            return
+        }
+        updateItem.title = "正在安装更新 \(info.version)…"
+        let work = temp.deletingLastPathComponent()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.verifyAndInstall(info, zip: temp, work: work)
+        }
+    }
+
+    func updateFailed(_ title: String, _ detail: String) {
+        logEvent("更新失败：\(title) — \(detail)")
+        DispatchQueue.main.async { [weak self] in
+            self?.updateItem.isEnabled = true
+            self?.updateItem.title = "检查更新…"
+            self?.alert(title, detail)
+        }
+    }
+
+    /// 后台线程：校验 → 解压 → 校对版本 → 用独立脚本在退出后替换 App 并重启。
+    func verifyAndInstall(_ info: UpdateInfo, zip: URL, work: URL) {
+        let staged = verifyAndExtractUpdate(info, zip: zip, work: work)
+        if let error = staged.error { updateFailed("更新失败", error); return }
+        guard let newApp = staged.app else { updateFailed("更新失败", "未能解压更新包"); return }
+        // 3. 独立脚本：等本进程退出 → 备份旧 App → 替换 → 重新打开；失败则回滚
+        var appPath = Bundle.main.bundleURL.path
+        while appPath.count > 1, appPath.hasSuffix("/") { appPath.removeLast() }   // 去掉可能的尾斜杠
+        let script = makeUpdateApplyScript(pid: getpid(), appPath: appPath, newAppPath: newApp.path)
+        let scriptURL = work.appendingPathComponent("apply-update.sh")
+        do { try script.write(to: scriptURL, atomically: true, encoding: .utf8) } catch {
+            updateFailed("更新失败", "无法写入安装脚本：\(error.localizedDescription)"); return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [scriptURL.path]
+        do { try p.run() } catch {
+            updateFailed("更新失败", "无法启动安装脚本：\(error.localizedDescription)"); return
+        }
+        logEvent("更新 \(info.version) 已下载并校验，即将重启安装")
+        DispatchQueue.main.async { [weak self] in
+            self?.updateItem.title = "正在重启以完成更新…"
+            NSApp.terminate(nil)
+            // 走到这里说明退出被取消（恢复休眠未确认）
+            self?.updateItem.title = "检查更新…"
+            self?.updateItem.isEnabled = true
+            logEvent("更新取消：退出前未能确认恢复休眠")
+        }
+    }
+
     @objc func onQuit() {
         NSApp.terminate(nil)
     }
@@ -1244,6 +1589,51 @@ if CommandLine.arguments.contains("--events") {
 // 诊断开关：打印显示器状态
 if CommandLine.arguments.contains("--displays") {
     print(hasExternalDisplay() ? "external" : "builtin-only")
+    exit(0)
+}
+
+// 诊断开关：查询 GitHub 上的最新版本（只查询，不下载、不弹窗）
+if CommandLine.arguments.contains("--check-update") {
+    let session = makeUpdateSession()
+    var result: UpdateInfo?
+    let sem = DispatchSemaphore(value: 0)
+    fetchLatestUpdate(session) { info in result = info; sem.signal() }
+    _ = sem.wait(timeout: .now() + 25)
+    if let info = result {
+        print("latest=\(info.version) current=\(appVersion()) newer=\(isVersion(info.version, newerThan: appVersion()) ? "yes" : "no")")
+        print("zip=\(info.zipURL?.absoluteString ?? "-")")
+        print("sums=\(info.checksumsURL?.absoluteString ?? "-")")
+    } else {
+        print("check failed")
+    }
+    exit(0)
+}
+
+// 诊断开关：完整走一遍「下载 → SHA256 校验 → 解压 → 版本核对」（不替换 App、不重启）
+if CommandLine.arguments.contains("--update-selftest") {
+    let session = makeUpdateSession()
+    var latest: UpdateInfo?
+    let sem = DispatchSemaphore(value: 0)
+    fetchLatestUpdate(session) { info in latest = info; sem.signal() }
+    _ = sem.wait(timeout: .now() + 25)
+    guard let info = latest, let zipURL = info.zipURL else { print("selftest FAILED: fetch"); exit(1) }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shouye-selftest-\(info.version)")
+    try? FileManager.default.removeItem(at: dir)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var saved: URL?
+    let sem2 = DispatchSemaphore(value: 0)
+    session.downloadTask(with: zipURL) { tmp, _, _ in
+        if let tmp = tmp {
+            let dest = dir.appendingPathComponent(zipURL.lastPathComponent)
+            if (try? FileManager.default.moveItem(at: tmp, to: dest)) != nil { saved = dest }
+        }
+        sem2.signal()
+    }.resume()
+    _ = sem2.wait(timeout: .now() + 90)
+    guard let zip = saved else { print("selftest FAILED: download"); exit(1) }
+    let r = verifyAndExtractUpdate(info, zip: zip, work: dir)
+    if let err = r.error { print("selftest FAILED: \(err)"); exit(1) }
+    print("selftest OK: version=\(info.version) app=\(r.app?.lastPathComponent ?? "-")")
     exit(0)
 }
 

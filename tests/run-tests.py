@@ -71,6 +71,8 @@ final class MemoryDefaults {
     func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     func bool(forKey key: String, defaultValue: Bool) -> Bool { values[key] as? Bool ?? defaultValue }
     func integer(forKey key: String) -> Int { values[key] as? Int ?? 0 }
+    func double(forKey key: String) -> Double { (values[key] as? NSNumber)?.doubleValue ?? 0 }
+    func string(forKey key: String) -> String? { values[key] as? String }
     func set(_ value: Any?, forKey key: String) { values[key] = value }
 }
 final class Probe {
@@ -331,6 +333,30 @@ reset()
 do {
     probe.rawPowerOutput = "SleepDisabled 10\n"
     check(currentSleepDisabled() == nil, "invalid system state is unknown rather than substring true")
+}
+do {
+    check(isVersion("1.4.0", newerThan: "1.3.1"), "newer version detected")
+    check(!isVersion("1.3.1", newerThan: "1.3.1"), "same version is not newer")
+    check(isVersion("1.10.0", newerThan: "1.9.9"), "version compare is numeric")
+    check(!isVersion("1.3.0", newerThan: "1.3.1"), "older version is not newer")
+
+    let api = """
+    {"tag_name":"v1.4.0","html_url":"https://github.com/zyding123/shouye/releases/tag/v1.4.0","assets":[{"name":"Shouye-1.4.0-macOS-universal.zip","browser_download_url":"https://example.test/Shouye-1.4.0-macOS-universal.zip"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.test/SHA256SUMS.txt"}]}
+    """
+    if let info = parseLatestRelease(Data(api.utf8)) {
+        check(info.version == "1.4.0" && info.zipURL?.lastPathComponent == "Shouye-1.4.0-macOS-universal.zip" && info.checksumsURL != nil, "latest release JSON parsed")
+    } else { check(false, "latest release JSON parsed") }
+
+    let atom = "<feed><entry><link href=\"https://github.com/zyding123/shouye/releases/tag/v1.5.2\"/></entry></feed>"
+    check(parseAtomLatestVersion(Data(atom.utf8)) == "1.5.2", "atom fallback version parsed")
+
+    check(parseSHA256Sums("abc123  Shouye-1.4.0-macOS-universal.zip\nfff  INSTALL.txt\n", file: "Shouye-1.4.0-macOS-universal.zip") == "abc123", "SHA256SUMS entry parsed")
+
+    let updScript = makeUpdateApplyScript(pid: 123, appPath: "/Applications/守夜.app", newAppPath: "/tmp/My App/守夜.app")
+    let updScriptPath = testRoot + "/apply-update.sh"
+    try? updScript.write(toFile: updScriptPath, atomically: true, encoding: .utf8)
+    check(originalRunTask("/bin/sh", ["-n", updScriptPath]).code == 0, "update apply script syntax valid")
+    check(updScript.contains("'/Applications/守夜.app'") && updScript.contains("'/tmp/My App/守夜.app'"), "update apply script quotes paths")
 }
 print("\(passed) assertions passed; system power, admin execution and login operations were mocked.")
 '''
