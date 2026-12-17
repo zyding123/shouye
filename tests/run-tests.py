@@ -360,9 +360,14 @@ do {
 }
 do {
     check(!hotKeyHoldReached(pressedAt: nil, now: 100), "hotkey without press never triggers")
-    check(!hotKeyHoldReached(pressedAt: 100, now: 100.5), "short hotkey press does not toggle")
-    check(hotKeyHoldReached(pressedAt: 100, now: 101.2), "hotkey long press reaches threshold")
-    check(!hotKeyHoldReached(pressedAt: 100, now: 101.19), "hotkey just below threshold does not toggle")
+    check(kHotKeyHoldSeconds == 0.5, "hotkey hold threshold is 0.5 seconds")
+    check(!hotKeyHoldReached(pressedAt: 100, now: 100 + kHotKeyHoldSeconds - 0.01), "short hotkey press does not toggle")
+    check(hotKeyHoldReached(pressedAt: 100, now: 100 + kHotKeyHoldSeconds), "hotkey long press reaches threshold")
+    check(!hotKeyHoldReached(pressedAt: 100, now: 100 + kHotKeyHoldSeconds - 0.001), "hotkey just below threshold does not toggle")
+
+    check(formatBytes(512) == "512 B", "format bytes under 1KB")
+    check(formatBytes(2048) == "2 KB", "format bytes in KB")
+    check(formatBytes(1_048_576) == "1.0 MB", "format bytes in MB")
 }
 print("\(passed) assertions passed; system power, admin execution and login operations were mocked.")
 '''

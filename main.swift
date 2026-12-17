@@ -474,14 +474,14 @@ func verifyAndExtractUpdate(_ info: UpdateInfo, zip: URL, work: URL) -> (app: UR
     return (newApp, nil)
 }
 
-// MARK: - 长按快捷键切换（⌃⇧L 按住 1.2 秒）
+// MARK: - 长按快捷键切换（⌃⇧L 按住 0.5 秒）
 //  用 Carbon 的全局热键 API：不需要辅助功能 / 输入监控权限，也不会因签名变化失效。
 //  键位避开 ⌘ 与 ⌥（被语音输入等占用），只用 ⌃ + ⇧。
 
 let kHotKeySignature: OSType = 0x4C47484B   // 'LGHK'
 let kHotKeyToggleID: UInt32 = 1
-let kHotKeyHoldSeconds: TimeInterval = 1.2
-let kHotKeyHint = "长按 ⌃⇧L 切换守夜（1.2 秒）"
+let kHotKeyHoldSeconds: TimeInterval = 0.5
+let kHotKeyHint = "长按 ⌃⇧L 切换守夜（\(kHotKeyHoldSeconds) 秒）"
 
 var hotKeyToggleHandler: (() -> Void)?
 var hotKeyPressUptime: TimeInterval?
@@ -528,6 +528,63 @@ func installToggleHotKey() -> Bool {
     return status == noErr
 }
 
+/// 带字节级进度的下载器（URLSessionDownloadDelegate）。
+/// 仍然在 didFinishDownloadingTo 里同步搬走临时文件——回调返回后系统会删除它。
+final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var destination: URL?
+    private var savedFile: URL?
+    var onProgress: ((Double, Int64, Int64) -> Void)?
+    var onFinish: ((URL?, Error?) -> Void)?
+
+    func start(from url: URL, to destination: URL) {
+        self.destination = destination
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpAdditionalHeaders = ["User-Agent": "Shouye/\(appVersion())"]
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        session = s
+        let t = s.downloadTask(with: url)
+        task = t
+        t.resume()
+    }
+
+    func cancel() { task?.cancel() }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let fraction: Double = totalBytesExpectedToWrite > 0
+            ? min(1, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+            : 0
+        let cb = onProgress
+        DispatchQueue.main.async { cb?(fraction, totalBytesWritten, totalBytesExpectedToWrite) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let dest = destination else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: dest)
+        if (try? fm.moveItem(at: location, to: dest)) != nil { savedFile = dest }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let file = savedFile
+        let cb = onFinish
+        DispatchQueue.main.async { cb?(file, error) }
+        session.finishTasksAndInvalidate()
+    }
+}
+
+/// 字节数格式化（进度文字用）。
+func formatBytes(_ n: Int64) -> String {
+    if n >= 1_048_576 { return String(format: "%.1f MB", Double(n) / 1_048_576.0) }
+    if n >= 1024 { return String(format: "%.0f KB", Double(n) / 1024.0) }
+    return "\(n) B"
+}
+
 // MARK: - 主控制器
 
 final class LidGuard: NSObject, NSApplicationDelegate {
@@ -569,7 +626,17 @@ final class LidGuard: NSObject, NSApplicationDelegate {
     var checkingUpdate = false
     var pendingUpdate: UpdateInfo?
     var updateSession: URLSession?
-    var updateDownload: URLSessionDownloadTask?
+    var updateDownloader: UpdateDownloader?
+
+    // 下载进度面板
+    var progressPanel: NSPanel?
+    var progressBar: NSProgressIndicator?
+    var progressLabel: NSTextField?
+    var progressTitleLabel: NSTextField?
+
+    // 快捷键切换时的角落提示
+    var toastPanel: NSPanel?
+    var toastGeneration = 0
 
     // ---------- 生命周期 ----------
 
@@ -610,13 +677,21 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         checkBattery()
         refreshUI()
 
-        // 全局快捷键：长按 ⌃⇧L 切换守夜（与菜单里的「暂停 / 开启」等价）
+        // 全局快捷键：长按 ⌃⇧L 切换守夜（与菜单里的「暂停 / 开启」等价），并在右上角提示结果
         hotKeyToggleHandler = { [weak self] in
+            guard let self = self else { return }
             logEvent("快捷键：长按 ⌃⇧L → 切换守夜")
-            self?.onToggle()
+            self.onToggle()
+            if self.isOn {
+                self.showHotKeyToast("守夜已开启 — 合盖不会休眠")
+            } else if self.statusError != nil {
+                self.showHotKeyToast("切换失败 — 请查看菜单")
+            } else {
+                self.showHotKeyToast("守夜已关闭 — 合盖会休眠")
+            }
         }
         if installToggleHotKey() {
-            logEvent("全局快捷键已注册：长按 ⌃⇧L（1.2 秒）切换守夜")
+            logEvent("全局快捷键已注册：\(kHotKeyHint)")
         } else {
             logEvent("全局快捷键 ⌃⇧L 注册失败（可能已被其他程序占用）")
         }
@@ -1477,32 +1552,166 @@ final class LidGuard: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(info.pageURL)
             return
         }
-        guard updateDownload == nil else { return }
+        guard updateDownloader == nil else { return }
         updateItem.isEnabled = false
-        updateItem.title = "正在下载更新 \(info.version)…"
+        updateItem.title = "正在下载更新 \(info.version)… 0%"
         logEvent("开始下载更新 \(info.version)")
-        updateSession?.invalidateAndCancel()
-        let session = makeUpdateSession()
-        updateSession = session
-        updateDownload = session.downloadTask(with: zipURL) { [weak self] tmp, _, err in
-            // 临时文件在回调返回后会被系统删除，必须在这里同步搬走再切主线程
-            var saved: URL?
-            if let tmp = tmp {
-                let fm = FileManager.default
-                let dir = fm.temporaryDirectory.appendingPathComponent("shouye-update-\(info.version)")
-                try? fm.removeItem(at: dir)
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dest = dir.appendingPathComponent(zipURL.lastPathComponent)
-                if (try? fm.moveItem(at: tmp, to: dest)) != nil { saved = dest }
-            }
-            DispatchQueue.main.async { self?.didDownloadUpdate(info, zipURL: zipURL, temp: saved, error: err) }
+
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("shouye-update-\(info.version)")
+        try? fm.removeItem(at: work)
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let dest = work.appendingPathComponent(zipURL.lastPathComponent)
+
+        let downloader = UpdateDownloader()
+        updateDownloader = downloader
+        downloader.onProgress = { [weak self] fraction, received, expected in
+            self?.showDownloadProgress(fraction: fraction, received: received, expected: expected, version: info.version)
         }
-        updateDownload?.resume()
+        downloader.onFinish = { [weak self] file, error in
+            self?.didDownloadUpdate(info, zipURL: zipURL, temp: file, error: error)
+        }
+        showDownloadPanel(version: info.version)
+        downloader.start(from: zipURL, to: dest)
+    }
+
+    /// 下载进度面板：浮在屏幕中央的小窗口，显示进度条 + 百分比 / 已下载大小 + 取消按钮。
+    func showDownloadPanel(version: String) {
+        if progressPanel == nil {
+            let w: CGFloat = 380, h: CGFloat = 132
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            panel.title = "正在更新守夜"
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.isMovableByWindowBackground = true
+            let content = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            panel.contentView = content
+
+            let title = NSTextField(labelWithString: "正在下载更新 \(version)…")
+            title.frame = NSRect(x: 20, y: h - 40, width: w - 40, height: 22)
+            title.font = .systemFont(ofSize: 14, weight: .semibold)
+            content.addSubview(title)
+
+            let bar = NSProgressIndicator()
+            bar.style = .bar
+            bar.isIndeterminate = false
+            bar.minValue = 0
+            bar.maxValue = 1
+            bar.doubleValue = 0
+            bar.frame = NSRect(x: 20, y: h - 72, width: w - 40, height: 18)
+            content.addSubview(bar)
+
+            let label = NSTextField(labelWithString: "0%")
+            label.frame = NSRect(x: 20, y: 18, width: w - 40 - 96, height: 18)
+            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            label.textColor = .secondaryLabelColor
+            content.addSubview(label)
+
+            let cancel = NSButton(title: "取消", target: self, action: #selector(onCancelUpdateDownload))
+            cancel.bezelStyle = .rounded
+            cancel.frame = NSRect(x: w - 20 - 76, y: 12, width: 76, height: 28)
+            content.addSubview(cancel)
+
+            progressPanel = panel
+            progressBar = bar
+            progressLabel = label
+            progressTitleLabel = title
+            NotificationCenter.default.addObserver(self, selector: #selector(updatePanelClosed(_:)),
+                                                   name: NSWindow.willCloseNotification, object: panel)
+        }
+        progressTitleLabel?.stringValue = "正在下载更新 \(version)…"
+        progressBar?.doubleValue = 0
+        progressLabel?.stringValue = "0%"
+        progressPanel?.center()
+        NSApp.activate(ignoringOtherApps: true)
+        progressPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    func hideDownloadPanel() {
+        progressPanel?.orderOut(nil)
+    }
+
+    func showDownloadProgress(fraction: Double, received: Int64, expected: Int64, version: String) {
+        progressBar?.doubleValue = fraction
+        let pct = Int((fraction * 100).rounded(.down))
+        var text = "\(pct)%"
+        if expected > 0 { text += "  ·  \(formatBytes(received)) / \(formatBytes(expected))" }
+        progressLabel?.stringValue = text
+        updateItem.title = "正在下载更新 \(version)… \(pct)%"
+    }
+
+    /// 快捷键切换后的角落小提示（右上角，约 2 秒自动消失，不拦截鼠标）。
+    func showHotKeyToast(_ text: String) {
+        toastGeneration += 1
+        let gen = toastGeneration
+        toastPanel?.orderOut(nil)
+
+        let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        let textWidth = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        let w = max(220, textWidth + 48), h: CGFloat = 48
+
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 12
+        effect.layer?.masksToBounds = true
+        panel.contentView = effect
+
+        let label = NSTextField(labelWithString: text)
+        label.font = font
+        label.alignment = .center
+        label.textColor = NSColor.white.withAlphaComponent(0.95)
+        label.frame = NSRect(x: 12, y: (h - 20) / 2, width: w - 24, height: 20)
+        effect.addSubview(label)
+
+        if let vf = NSScreen.main?.visibleFrame {
+            // 右上角，避开菜单栏（visibleFrame 已扣掉菜单栏）
+            panel.setFrameOrigin(NSPoint(x: vf.maxX - w - 24, y: vf.maxY - h - 24))
+        }
+        toastPanel = panel
+        panel.orderFrontRegardless()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, self.toastGeneration == gen else { return }
+            self.toastPanel?.orderOut(nil)
+        }
+    }
+
+    @objc func onCancelUpdateDownload() {
+        logEvent("取消下载更新（用户）")
+        updateDownloader?.cancel()
+    }
+
+    @objc func updatePanelClosed(_ note: Notification) {
+        // 点窗口的关闭按钮 = 取消下载
+        if updateDownloader != nil { updateDownloader?.cancel() }
     }
 
     func didDownloadUpdate(_ info: UpdateInfo, zipURL: URL, temp: URL?, error: Error?) {
-        updateDownload = nil
+        updateDownloader = nil
+        hideDownloadPanel()
         updateItem.isEnabled = true
+        if let e = error as? URLError, e.code == .cancelled {
+            logEvent("已取消下载更新 \(info.version)")
+            updateItem.title = pendingUpdate != nil ? "有新版本 \(info.version) 可下载…" : "检查更新…"
+            return
+        }
         guard let temp = temp else {
             logEvent("更新下载失败：\(error?.localizedDescription ?? "未知错误")")
             updateItem.title = "检查更新…"
@@ -1705,6 +1914,34 @@ if CommandLine.arguments.contains("--update-selftest") {
     let r = verifyAndExtractUpdate(info, zip: zip, work: dir)
     if let err = r.error { print("selftest FAILED: \(err)"); exit(1) }
     print("selftest OK: version=\(info.version) app=\(r.app?.lastPathComponent ?? "-")")
+    exit(0)
+}
+
+// 诊断开关：预览更新进度面板（不联网；弹 1.5 秒后退出）
+if CommandLine.arguments.contains("--progress-demo") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let d = LidGuard()
+    d.updateItem = NSMenuItem(title: "检查更新…", action: nil, keyEquivalent: "")
+    d.showDownloadPanel(version: "9.9.9")
+    d.showDownloadProgress(fraction: 0.42, received: 210_000, expected: 500_000, version: "9.9.9")
+    RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    let p = d.progressPanel
+    print("visible=\(p?.isVisible ?? false) frame=\(p?.frame ?? .zero) bar=\(d.progressBar?.doubleValue ?? -1) label=\(d.progressLabel?.stringValue ?? "-") title=\(d.progressTitleLabel?.stringValue ?? "-")")
+    exit(0)
+}
+
+// 诊断开关：预览快捷键切换提示（不联网；显示 2 秒后自动消失）
+if CommandLine.arguments.contains("--toast-demo") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let d = LidGuard()
+    d.showHotKeyToast("守夜已开启 — 合盖不会休眠")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    let during = d.toastPanel?.isVisible ?? false
+    let frame = d.toastPanel?.frame ?? .zero
+    RunLoop.main.run(until: Date().addingTimeInterval(1.8))
+    print("toast during=\(during) after=\(d.toastPanel?.isVisible ?? false) frame=\(frame)")
     exit(0)
 }
 
