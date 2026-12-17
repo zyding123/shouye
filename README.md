@@ -4,13 +4,14 @@
 
 # 守夜 · LidGuard
 
-**合上盖子也不休眠** —— 并自动锁屏、延迟息屏。原生 Swift，无内核扩展、无常驻系统服务、不联网。
+**合上盖子也不休眠** —— 并自动锁屏、延迟息屏。原生 Swift，无内核扩展、无常驻系统服务、无遥测；只有检查/下载更新时会访问 GitHub。
 
 </div>
 
 > A tiny macOS menu-bar app that keeps your MacBook awake with the lid closed,
 > with automatic lock screen, delayed display-off, and verified restore, a watchdog, and low-battery protection.
 > Native Swift · no kext · no daemon · no telemetry · Universal (Apple Silicon + Intel), macOS 13+
+> Long-press ⌃⇧L to toggle · in-app updates from GitHub Releases (the only time it uses the network)
 
 ---
 
@@ -32,8 +33,9 @@ macOS 自带的「合盖模式」要求**外接显示器 + 电源 + 键鼠**，�
 | **接外接显示器时暂停**（默认开） | 接入外接屏时自动暂停守夜，拔掉后自动恢复守护；可在菜单里关掉 |
 | **恢复保护** | 正常退出先确认恢复；主进程消失由看门狗恢复；低电量自动尝试恢复 |
 | **自愈巡检** | 每 15 秒核对一次系统状态，被外部改掉能自己修回来 |
-| **检查更新** | 菜单里「检查更新…」手动检查；启动后每天自动查一次。有新版时应用内下载、校验、替换并自动重启 |
-| **全局快捷键** | **长按 ⌃⇧L 0.5 秒** 切换守夜 / 休眠（不需要辅助功能权限，键位不占 ⌘/⌥） |
+| **检查更新** | 菜单里「检查更新…」手动检查；启动后每天自动查一次。有新版时**应用内下载**（进度条 + 百分比，可取消）、校验、替换并自动重启 |
+| **全局快捷键** | **长按 ⌃⇧L 0.5 秒** 切换守夜 / 休眠；切换后屏幕右上角弹出约 2 秒提示。不需要辅助功能权限，键位不占 ⌘/⌥ |
+| GitHub 项目主页 | 菜单里的「GitHub 项目主页…」用默认浏览器打开项目主页 |
 | 电量兜底 | 未接电源且达到阈值时尝试恢复；失败明确提示并继续重试 |
 | 不占 Dock | 只驻留菜单栏；**图标在 = 程序在跑** |
 
@@ -60,7 +62,7 @@ macOS 自带的「合盖模式」要求**外接显示器 + 电源 + 键鼠**，�
 - 使用安装包无需开发工具；自行编译需要 **Command Line Tools**（`xcode-select --install`）
 - **不需要** Xcode 完整版，**不需要** Homebrew，没有任何第三方依赖
 
-> 测试环境：MacBook Pro（M5 Pro）/ macOS 27.0.1（原生）；Intel 切片通过 Rosetta 2 验证。**未在真实 Intel 硬件上测试。**
+> 测试环境：MacBook Pro（M5 Pro）/ macOS 27.3（原生）；Intel 切片通过 Rosetta 2 验证。**未在真实 Intel 硬件上测试。**
 
 ## 安装
 
@@ -68,8 +70,8 @@ macOS 自带的「合盖模式」要求**外接显示器 + 电源 + 键鼠**，�
 
 前往 [GitHub Releases](https://github.com/zyding123/shouye/releases/latest) 下载：
 
-- **DMG**：打开 `Shouye-1.3.0-macOS-universal.dmg`，把「守夜.app」拖到 Applications。
-- **ZIP**：解压 `Shouye-1.3.0-macOS-universal.zip`，把 App 移到「应用程序」后打开。
+- **DMG**：打开 `Shouye-<版本>-macOS-universal.dmg`（例如 `Shouye-1.5.2-macOS-universal.dmg`），把「守夜.app」拖到 Applications。
+- **ZIP**：解压 `Shouye-<版本>-macOS-universal.zip`，把 App 移到「应用程序」后打开。
 - 安装版是通用二进制（Apple Silicon + Intel）；无需 Xcode、Command Line Tools 或 Homebrew。`Source code` 为源码包，不是安装包。
 
 如果正在合盖远程使用旧版，正常退出会恢复休眠，请先开盖再更新，避免远程连接中断。
@@ -83,7 +85,7 @@ cd shouye
 open build/守夜.app
 ```
 
-`build.sh` 会调用系统自带的 Swift 编译器生成 `.app` 并做 ad-hoc 签名。App 内包含独立命名的 `LidGuardWatchdog` 子进程。建议构建后把完整 `.app` 移到 `/Applications` 再开启登录启动；也支持其他稳定路径，但移动 App 后需要重新设置登录启动。
+`build.sh` 会调用系统自带的 Swift 编译器生成 `.app` 并做 ad-hoc 签名（默认同时编译 Apple Silicon 与 Intel 两个架构；`ARCHS=arm64 ./build.sh` 可只编单架构）。App 内包含独立命名的 `LidGuardWatchdog` 子进程。建议构建后把完整 `.app` 移到 `/Applications` 再开启登录启动；也支持其他稳定路径，但移动 App 后需要重新设置登录启动。
 
 ### 首次打开
 
@@ -131,6 +133,19 @@ GitHub 项目主页…
 - 下载时屏幕中央会弹出进度面板（进度条 + 百分比 / 大小，可取消）；任一步失败都会放弃并提示，可改从 Release 页面手动下载。
 - 查询走 GitHub API；被限流或失败时自动回退到 `releases.atom`。
 
+**GitHub 项目主页**：菜单里的「GitHub 项目主页…」会用默认浏览器打开项目主页
+（https://github.com/zyding123/shouye）。
+
+### 全局快捷键
+
+- **长按 `⌃⇧L` 0.5 秒** 在「守夜 / 休眠」之间切换（等价于点菜单里的「暂停 / 开启」）。
+- 触发后屏幕**右上角**会弹出约 2 秒的小提示：
+  `守夜已开启 — 合盖不会休眠` / `守夜已关闭 — 合盖会休眠` / `切换失败 — 请查看菜单`。
+- 按住不足 0.5 秒不会触发；触发一次后松手前不会重复触发。
+- 不占用 ⌘ / ⌥（留给语音输入等）；也不需要辅助功能 / 输入监控权限（用的是系统 Carbon 全局热键）。
+- 为什么不选 Fn：macOS 自己用它（输入法 / 表情 / 听写），第三方中文输入法也常占用；
+  单独监听 Fn 还要额外权限，ad-hoc 签名每次更新后可能失效。
+
 ## 权限说明（重要）
 
 这是唯一需要授权的动作：
@@ -153,8 +168,9 @@ sudo pmset -a disablesleep 0   # 恢复
 
 ### 它不做什么
 
-- ❌ 不联网，**没有任何网络代码**
-- ❌ 不收集数据、没有遥测
+- ❌ 不收集数据、没有遥测、没有第三方 SDK
+- ⚠️ 只在**检查更新 / 下载更新**时联网（GitHub API、`releases.atom`、Release 下载地址），
+  其余功能完全本地
 - ❌ 不写内核扩展，不需要关闭 SIP
 - ⚠️ 唯一的后台进程是独立命名的 **`LidGuardWatchdog` 子进程**。
   开启前须通过就绪确认；主进程消失后，它尝试恢复并回读确认，失败则继续重试。
@@ -175,7 +191,7 @@ sudo pmset -a disablesleep 0   # 恢复
 
 ## 实现要点（含踩坑）
 
-代码不多（单文件约 960 行），但有几处不太显然的地方：
+代码不多（单文件约 2000 行），但有几处不太显然的地方：
 
 1. **读合盖状态**：`IOKit` → `IOPMrootDomain` 的 `AppleClamshellState`。
    每 2 秒读一次，纯内存操作，不起子进程。
@@ -206,16 +222,27 @@ sudo pmset -a disablesleep 0   # 恢复
    且每次重设 `toolTip` 会把它拖到鼠标当前位置（Apple 开发者论坛 856187）。
    本程序的状态由标题文字「守夜 / 休眠」和菜单里的状态行表达，因此直接不用 tooltip 来规避。
 
+8. **全局快捷键**：Carbon `RegisterEventHotKey` 注册 `⌃⇧L`，用 `kEventHotKeyPressed / Released` 计时；
+   按住达到 0.5 秒触发一次。不需要辅助功能权限（事件监听类方案才需要）。
+
+9. **应用内更新**：GitHub API → 下载 zip（`URLSessionDownloadDelegate` 上报字节进度，弹出进度面板）→
+   `SHA256SUMS.txt` 校验 → `ditto -x -k` 解压 → 核对 Info.plist 的版本与包标识 → 退出后由独立脚本替换并重启
+   （旧的先备份，失败回滚）。注意 `URLSession.downloadTask` 的临时文件在回调返回后就被系统删掉，必须同步搬走。
+
 ### 诊断命令
 
 ```bash
-./build/守夜.app/Contents/MacOS/LidGuard --lid          # 打印合盖状态
-./build/守夜.app/Contents/MacOS/LidGuard --lockstate    # 打印是否已锁屏
-./build/守夜.app/Contents/MacOS/LidGuard --lock-only    # 只请求锁屏、不息屏；accepted 不代表已确认
-./build/守夜.app/Contents/MacOS/LidGuard --test-lock    # 确认锁屏后息屏，未确认则跳过
-./build/守夜.app/Contents/MacOS/LidGuard --events       # 打印运行记录
-./build/守夜.app/Contents/MacOS/LidGuard --force-off    # 把开关强制改回 0（测自愈用）
-./build/守夜.app/Contents/MacOS/LidGuard --check-update # 查询 GitHub 上的最新版本（只查询不下载）
+./build/守夜.app/Contents/MacOS/LidGuard --lid            # 打印合盖状态
+./build/守夜.app/Contents/MacOS/LidGuard --displays       # 打印显示器状态（external / builtin-only）
+./build/守夜.app/Contents/MacOS/LidGuard --lockstate      # 打印是否已锁屏
+./build/守夜.app/Contents/MacOS/LidGuard --lock-only      # 只请求锁屏、不息屏；accepted 不代表已确认
+./build/守夜.app/Contents/MacOS/LidGuard --test-lock      # 确认锁屏后息屏，未确认则跳过
+./build/守夜.app/Contents/MacOS/LidGuard --events         # 打印运行记录
+./build/守夜.app/Contents/MacOS/LidGuard --force-off      # 把开关强制改回 0（测自愈用）
+./build/守夜.app/Contents/MacOS/LidGuard --check-update   # 查询 GitHub 上的最新版本（只查询不下载）
+./build/守夜.app/Contents/MacOS/LidGuard --update-selftest # 下载最新 release 并走完校验/解压/版本核对（不替换）
+./build/守夜.app/Contents/MacOS/LidGuard --progress-demo  # 预览下载进度面板（不联网）
+./build/守夜.app/Contents/MacOS/LidGuard --toast-demo     # 预览快捷键切换提示（不联网）
 ```
 
 `tools/probe-lock.swift` 是一个独立探针，用来验证锁屏接口在当前系统上是否可用：
@@ -234,7 +261,7 @@ sudo pmset -a disablesleep 0   # 恢复
 SWIFTC="$(xcrun --find swiftc)" SDK_PATH="$(xcrun --show-sdk-path)" python3 tests/run-tests.py
 ```
 
-测试从当前源码生成隔离副本，将电源写入、管理员执行、授权检查、登录项和用户偏好替换为模拟边界，不启动已安装 App。覆盖恢复失败、启动重试取消、锁屏确认、菜单/模态定时器、息屏状态、登录项回滚、脚本转义和命令超时；独立看门狗测试只结束唯一命名的测试进程，验证恢复重试及所有者交接。
+测试从当前源码生成隔离副本，将电源写入、管理员执行、授权检查、登录项和用户偏好替换为模拟边界，不启动已安装 App。覆盖恢复失败、启动重试取消、锁屏确认、菜单/模态定时器、息屏状态、登录项回滚、脚本转义、命令超时，以及版本比较、Release JSON / Atom 解析、更新脚本语法、快捷键长按阈值与字节格式化；独立看门狗测试只结束唯一命名的测试进程，验证恢复重试及所有者交接。
 
 GitHub Actions 在 macOS 上运行相同测试、构建并验证签名。自动化测试不替代真实合盖、低电量、注销或不同 macOS 版本的兼容性验证。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -260,4 +287,4 @@ GitHub Actions 在 macOS 上运行相同测试、构建并验证签名。自动�
 
 ---
 
-<sub>在 macOS 27.0.1（Apple Silicon）与 Rosetta 2（模拟 Intel）上开发与测试。欢迎 issue，但不保证响应速度。</sub>
+<sub>在 macOS 27.3（Apple Silicon）与 Rosetta 2（模拟 Intel）上开发与测试。欢迎 issue，但不保证响应速度。</sub>
