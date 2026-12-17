@@ -9,6 +9,7 @@
 
 import Cocoa
 import IOKit
+import Carbon
 
 // MARK: - 常量
 
@@ -473,6 +474,60 @@ func verifyAndExtractUpdate(_ info: UpdateInfo, zip: URL, work: URL) -> (app: UR
     return (newApp, nil)
 }
 
+// MARK: - 长按快捷键切换（⌃⇧L 按住 1.2 秒）
+//  用 Carbon 的全局热键 API：不需要辅助功能 / 输入监控权限，也不会因签名变化失效。
+//  键位避开 ⌘ 与 ⌥（被语音输入等占用），只用 ⌃ + ⇧。
+
+let kHotKeySignature: OSType = 0x4C47484B   // 'LGHK'
+let kHotKeyToggleID: UInt32 = 1
+let kHotKeyHoldSeconds: TimeInterval = 1.2
+let kHotKeyHint = "长按 ⌃⇧L 切换守夜（1.2 秒）"
+
+var hotKeyToggleHandler: (() -> Void)?
+var hotKeyPressUptime: TimeInterval?
+var hotKeyFiredThisPress = false
+var hotKeyRef: EventHotKeyRef?
+
+/// 纯函数：从按下到 now 是否已满长按阈值（便于测试）。
+func hotKeyHoldReached(pressedAt: TimeInterval?, now: TimeInterval) -> Bool {
+    guard let p = pressedAt else { return false }
+    return now - p >= kHotKeyHoldSeconds
+}
+
+/// Carbon 热键回调：按住达到阈值触发一次；松开前不会重复触发。
+func hotKeyEventHandler(_ callRef: EventHandlerCallRef?, _ event: EventRef?, _ userData: UnsafeMutableRawPointer?) -> OSStatus {
+    guard let event = event else { return noErr }
+    let kind = GetEventKind(event)
+    if kind == UInt32(kEventHotKeyPressed) {
+        hotKeyPressUptime = ProcessInfo.processInfo.systemUptime
+        hotKeyFiredThisPress = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + kHotKeyHoldSeconds + 0.02) {
+            guard !hotKeyFiredThisPress,
+                  hotKeyHoldReached(pressedAt: hotKeyPressUptime, now: ProcessInfo.processInfo.systemUptime) else { return }
+            hotKeyFiredThisPress = true
+            hotKeyToggleHandler?()
+        }
+    } else if kind == UInt32(kEventHotKeyReleased) {
+        hotKeyPressUptime = nil
+        hotKeyFiredThisPress = false
+    }
+    return noErr
+}
+
+/// 注册 ⌃⇧L 全局热键。返回是否注册成功（同键位已被其他程序占用时会失败）。
+@discardableResult
+func installToggleHotKey() -> Bool {
+    var specs = [
+        EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+        EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+    ]
+    InstallEventHandler(GetEventDispatcherTarget(), hotKeyEventHandler, specs.count, &specs, nil, nil)
+    let id = EventHotKeyID(signature: kHotKeySignature, id: kHotKeyToggleID)
+    let modifiers = UInt32(controlKey) | UInt32(shiftKey)
+    let status = RegisterEventHotKey(UInt32(kVK_ANSI_L), modifiers, id, GetEventDispatcherTarget(), 0, &hotKeyRef)
+    return status == noErr
+}
+
 // MARK: - 主控制器
 
 final class LidGuard: NSObject, NSApplicationDelegate {
@@ -490,6 +545,7 @@ final class LidGuard: NSObject, NSApplicationDelegate {
     var externalDisplayItem: NSMenuItem!
     var fixAuthItem: NSMenuItem!
     var updateItem: NSMenuItem!
+    var hotKeyHintItem: NSMenuItem!
 
     var isOn = false            // 最近一次回读确认的实际状态
     var desiredOn = false      // 用户当前意图，与实际状态分开
@@ -553,6 +609,17 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         if isOn && !desiredOn { _ = disableMode(reason: "未建立恢复保护") }
         checkBattery()
         refreshUI()
+
+        // 全局快捷键：长按 ⌃⇧L 切换守夜（与菜单里的「暂停 / 开启」等价）
+        hotKeyToggleHandler = { [weak self] in
+            logEvent("快捷键：长按 ⌃⇧L → 切换守夜")
+            self?.onToggle()
+        }
+        if installToggleHotKey() {
+            logEvent("全局快捷键已注册：长按 ⌃⇧L（1.2 秒）切换守夜")
+        } else {
+            logEvent("全局快捷键 ⌃⇧L 注册失败（可能已被其他程序占用）")
+        }
 
         // 启动 10 秒后检查一次更新（每天最多一次；菜单里的「检查更新…」可随时手动查）
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
@@ -631,6 +698,10 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         toggleItem = NSMenuItem(title: "", action: #selector(onToggle), keyEquivalent: "t")
         toggleItem.target = self
         menu.addItem(toggleItem)
+
+        hotKeyHintItem = NSMenuItem(title: kHotKeyHint, action: nil, keyEquivalent: "")
+        hotKeyHintItem.isEnabled = false
+        menu.addItem(hotKeyHintItem)
 
         menu.addItem(NSMenuItem.separator())
 

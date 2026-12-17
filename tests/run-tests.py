@@ -358,6 +358,12 @@ do {
     check(originalRunTask("/bin/sh", ["-n", updScriptPath]).code == 0, "update apply script syntax valid")
     check(updScript.contains("'/Applications/守夜.app'") && updScript.contains("'/tmp/My App/守夜.app'"), "update apply script quotes paths")
 }
+do {
+    check(!hotKeyHoldReached(pressedAt: nil, now: 100), "hotkey without press never triggers")
+    check(!hotKeyHoldReached(pressedAt: 100, now: 100.5), "short hotkey press does not toggle")
+    check(hotKeyHoldReached(pressedAt: 100, now: 101.2), "hotkey long press reaches threshold")
+    check(!hotKeyHoldReached(pressedAt: 100, now: 101.19), "hotkey just below threshold does not toggle")
+}
 print("\(passed) assertions passed; system power, admin execution and login operations were mocked.")
 '''
     original_global = '\n'.join(originals[:2])
