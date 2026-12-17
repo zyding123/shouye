@@ -307,6 +307,7 @@ func restoreSleepOnce(expectedOwner: String? = nil) -> Bool {
 // MARK: - 检查更新（GitHub Releases）
 
 let kUpdateRepo = "zyding123/shouye"
+let kRepoHomePage = "https://github.com/\(kUpdateRepo)"
 let kUpdateAPI = "https://api.github.com/repos/\(kUpdateRepo)/releases/latest"
 let kUpdateAtom = "https://github.com/\(kUpdateRepo)/releases.atom"
 let kUpdatePage = "https://github.com/\(kUpdateRepo)/releases/latest"
@@ -844,6 +845,10 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         updateItem = NSMenuItem(title: "检查更新…", action: #selector(onCheckUpdate), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
+
+        let homeItem = NSMenuItem(title: "GitHub 项目主页…", action: #selector(onOpenHomePage), keyEquivalent: "")
+        homeItem.target = self
+        menu.addItem(homeItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1467,6 +1472,10 @@ final class LidGuard: NSObject, NSApplicationDelegate {
         """
         a.addButton(withTitle: "知道了")
         a.runModal()
+    }
+
+    @objc func onOpenHomePage() {
+        if let url = URL(string: kRepoHomePage) { NSWorkspace.shared.open(url) }
     }
 
     @objc func onShowLog() {
